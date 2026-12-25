@@ -7,7 +7,7 @@ on:
       - main
       - feat/remember-last-source
     paths:
-      - 'remember-last-source.patch'
+      - 'remember-last-source-overlay.zip'
       - '.github/workflows/build-windows-portable.yml'
 
 jobs:
@@ -24,16 +24,20 @@ jobs:
       - name: Enable Git longpaths
         run: git config --system core.longpaths true
 
-      - name: Apply remember-last-source patch
+      - name: Apply remember-last-source overlay
         shell: pwsh
         run: |
-          if (Test-Path "remember-last-source.patch") {
-            git apply --whitespace=nowarn remember-last-source.patch
-            git status --short
-          } else {
-            Write-Error "remember-last-source.patch not found"
-            exit 1
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path "remember-last-source-overlay.zip")) {
+            throw "remember-last-source-overlay.zip not found"
           }
+          Expand-Archive -Path "remember-last-source-overlay.zip" -DestinationPath "." -Force
+          foreach ($must in @("lib/pages/info/source_priority.dart", "test/source_priority_test.dart", "test/bangumi_client_route_test.dart")) {
+            if (-not (Test-Path $must)) {
+              throw "Missing expected overlaid file: $must"
+            }
+          }
+          git status --short
 
       - name: Ensure unzip is available for flutter-action
         shell: pwsh
