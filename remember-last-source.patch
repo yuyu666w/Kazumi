@@ -1,0 +1,1262 @@
+diff --git a/lib/pages/history/history_controller.dart b/lib/pages/history/history_controller.dart
+index 256dca3..fa99edd 100644
+--- a/lib/pages/history/history_controller.dart
++++ b/lib/pages/history/history_controller.dart
+@@ -34,6 +34,26 @@ abstract class _HistoryController with Store {
+     init();
+   }
+ 
++  List<History> getHistoriesForBangumi(
++    int bangumiId, {
++    String? entryKind,
++  }) {
++    return _historyRepository.getHistoriesForBangumi(
++      bangumiId,
++      entryKind: entryKind,
++    );
++  }
++
++  History? getLatestHistoryForBangumi(
++    int bangumiId, {
++    String? entryKind,
++  }) {
++    return _historyRepository.getLatestHistoryForBangumi(
++      bangumiId,
++      entryKind: entryKind,
++    );
++  }
++
+   Progress? lastWatching(
+     BangumiItem bangumiItem,
+     String adapterName, {
+diff --git a/lib/pages/history/history_page.dart b/lib/pages/history/history_page.dart
+index 707fab0..41db4a7 100644
+--- a/lib/pages/history/history_page.dart
++++ b/lib/pages/history/history_page.dart
+@@ -9,6 +9,7 @@ import 'package:kazumi/pages/collect/collect_controller.dart';
+ import 'package:kazumi/pages/history/history_controller.dart';
+ import 'package:kazumi/pages/history/history_list_view.dart';
+ import 'package:kazumi/pages/history/history_record_tile.dart';
++import 'package:kazumi/pages/info/info_module.dart' show InfoRouteArgs;
+ import 'package:kazumi/services/player/history_playback_service.dart';
+ import 'package:kazumi/services/plugin/rule_engine_models.dart'
+     show RuleCancelToken;
+@@ -197,7 +198,29 @@ class _HistoryCardState extends State<_HistoryCard> with KazumiDialogOwner {
+           task.withContext(
+               (context) => context.pushNamed('/video/', arguments: args));
+         case HistoryPlaybackUnavailable(:final reason):
+-          KazumiDialog.showToast(message: reason);
++          final isOnline = HistoryEntryKind.normalize(
++                widget.history.entryKind,
++              ) ==
++              HistoryEntryKind.online;
++          if (isOnline) {
++            final sourceLabel = widget.history.adapterName.trim().isEmpty
++                ? '上次播放源'
++                : '上次播放源「${widget.history.adapterName}」';
++            KazumiDialog.showToast(
++              message: '$sourceLabel暂不可用，已为你打开选源列表',
++            );
++            task.withContext(
++              (context) => context.pushNamed(
++                '/info/',
++                arguments: InfoRouteArgs(
++                  bangumiItem: widget.history.bangumiItem,
++                  openSourceSheetOnStart: true,
++                ),
++              ),
++            );
++          } else {
++            KazumiDialog.showToast(message: reason);
++          }
+       }
+     }, errorMessage: '暂时无法继续播放，请稍后重试');
+   }
+diff --git a/lib/pages/info/info_actions_menu.dart b/lib/pages/info/info_actions_menu.dart
+index 7eb2f17..458b973 100644
+--- a/lib/pages/info/info_actions_menu.dart
++++ b/lib/pages/info/info_actions_menu.dart
+@@ -13,9 +13,14 @@ import 'package:saver_gallery/saver_gallery.dart';
+ import 'package:url_launcher/url_launcher.dart';
+ 
+ class InfoActionsMenu extends StatefulWidget {
+-  const InfoActionsMenu({super.key, required this.bangumiItem});
++  const InfoActionsMenu({
++    super.key,
++    required this.bangumiItem,
++    this.onSelectSource,
++  });
+ 
+   final BangumiItem bangumiItem;
++  final VoidCallback? onSelectSource;
+ 
+   @override
+   State<InfoActionsMenu> createState() => _InfoActionsMenuState();
+@@ -106,6 +111,11 @@ class _InfoActionsMenuState extends State<InfoActionsMenu> {
+   Widget build(BuildContext context) {
+     return KazumiMenuButton(
+       menuChildren: [
++        if (widget.onSelectSource != null)
++          KazumiMenuItem(
++            onPressed: widget.onSelectSource,
++            label: '选择播放源',
++          ),
+         KazumiMenuItem(
+           onPressed: _savingCover ? null : _saveCover,
+           label: _savingCover ? '保存中…' : '保存封面',
+diff --git a/lib/pages/info/info_module.dart b/lib/pages/info/info_module.dart
+index 94062d8..fe55b5b 100644
+--- a/lib/pages/info/info_module.dart
++++ b/lib/pages/info/info_module.dart
+@@ -1,9 +1,21 @@
+ import 'package:flutter_modular/flutter_modular.dart';
+ import 'package:kazumi/modules/bangumi/bangumi_item.dart';
++import 'package:kazumi/pages/history/history_controller.dart';
+ import 'package:kazumi/pages/info/info_controller.dart';
+ import 'package:kazumi/pages/info/info_page.dart';
+ import 'package:kazumi/pages/route_error_page.dart';
+ import 'package:kazumi/plugins/plugins_controller.dart';
++import 'package:kazumi/services/player/history_playback_service.dart';
++
++class InfoRouteArgs {
++  const InfoRouteArgs({
++    required this.bangumiItem,
++    this.openSourceSheetOnStart = false,
++  });
++
++  final BangumiItem bangumiItem;
++  final bool openSourceSheetOnStart;
++}
+ 
+ final infoModule = createModule(
+   path: '/info',
+@@ -12,14 +24,25 @@ final infoModule = createModule(
+       '/',
+       provide: (s) => s.add<InfoController>(InfoController.new),
+       child: (context, state) {
+-        final bangumiItem = state.arguments;
+-        if (bangumiItem is! BangumiItem) {
++        final rawArgs = state.arguments;
++        final BangumiItem bangumiItem;
++        final bool openSourceSheetOnStart;
++        if (rawArgs is InfoRouteArgs) {
++          bangumiItem = rawArgs.bangumiItem;
++          openSourceSheetOnStart = rawArgs.openSourceSheetOnStart;
++        } else if (rawArgs is BangumiItem) {
++          bangumiItem = rawArgs;
++          openSourceSheetOnStart = false;
++        } else {
+           return const RouteErrorPage(message: '番组详情参数无效，请返回后重新打开。');
+         }
+         return InfoPage(
+           inputBangumiItem: bangumiItem,
+           infoController: context.read<InfoController>(),
+           pluginsController: inject<PluginsController>(),
++          historyController: inject<HistoryController>(),
++          historyPlaybackService: inject<HistoryPlaybackService>(),
++          openSourceSheetOnStart: openSourceSheetOnStart,
+         );
+       },
+     );
+diff --git a/lib/pages/info/info_page.dart b/lib/pages/info/info_page.dart
+index 95846f1..391f6f3 100644
+--- a/lib/pages/info/info_page.dart
++++ b/lib/pages/info/info_page.dart
+@@ -15,14 +15,20 @@ import 'package:kazumi/bean/dialog/dialog_helper.dart';
+ import 'package:kazumi/bean/widget/collect_button.dart';
+ import 'package:kazumi/bean/widget/embedded_native_control_area.dart';
+ import 'package:kazumi/modules/bangumi/bangumi_item.dart';
++import 'package:kazumi/modules/history/history_module.dart';
++import 'package:kazumi/pages/history/history_controller.dart';
+ import 'package:kazumi/pages/info/info_actions_menu.dart';
+ import 'package:kazumi/pages/info/info_controller.dart';
+ import 'package:kazumi/pages/info/info_tabview.dart';
+ import 'package:kazumi/pages/info/rating_review_dialog.dart';
++import 'package:kazumi/pages/info/source_priority.dart';
+ import 'package:kazumi/pages/info/source_sheet.dart';
+ import 'package:kazumi/plugins/plugins_controller.dart';
+ import 'package:kazumi/services/logging/logger.dart';
+ import 'package:kazumi/services/platform/desktop_window_config.dart';
++import 'package:kazumi/services/player/history_playback_service.dart';
++import 'package:kazumi/services/plugin/rule_engine_models.dart'
++    show RuleCancelToken;
+ import 'package:kazumi/services/storage/storage.dart';
+ import 'package:kazumi/utils/device.dart';
+ 
+@@ -32,11 +38,17 @@ class InfoPage extends StatefulWidget {
+     required this.inputBangumiItem,
+     required this.infoController,
+     required this.pluginsController,
++    required this.historyController,
++    required this.historyPlaybackService,
++    this.openSourceSheetOnStart = false,
+   });
+ 
+   final BangumiItem inputBangumiItem;
+   final InfoController infoController;
+   final PluginsController pluginsController;
++  final HistoryController historyController;
++  final HistoryPlaybackService historyPlaybackService;
++  final bool openSourceSheetOnStart;
+ 
+   @override
+   State<InfoPage> createState() => _InfoPageState();
+@@ -237,6 +249,13 @@ class _InfoPageState extends State<InfoPage>
+     infoTabController = TabController(length: _infoTabs.length, vsync: this);
+     showRating = GStorage.getSetting(SettingsKeys.showRating);
+     infoTabController.addListener(onInfoTabChanged);
++    if (widget.openSourceSheetOnStart) {
++      WidgetsBinding.instance.addPostFrameCallback((_) {
++        if (mounted) {
++          _openSourceSheet();
++        }
++      });
++    }
+   }
+ 
+   void onInfoTabChanged() {
+@@ -315,7 +334,38 @@ class _InfoPageState extends State<InfoPage>
+     }
+   }
+ 
+-  void _startWatching() {
++  bool _hasInstalledPlugin(String pluginName) {
++    for (final plugin in widget.pluginsController.pluginList) {
++      if (plugin.name == pluginName) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  List<History> _onlineHistoriesForCurrentBangumi() {
++    return widget.historyController.getHistoriesForBangumi(
++      infoController.bangumiItem.id,
++      entryKind: HistoryEntryKind.online,
++    );
++  }
++
++  History? _findReusableOnlineHistory() {
++    final latest = widget.historyController.getLatestHistoryForBangumi(
++      infoController.bangumiItem.id,
++      entryKind: HistoryEntryKind.online,
++    );
++    if (latest == null || latest.lastSrc.isEmpty) {
++      return null;
++    }
++    if (!_hasInstalledPlugin(latest.adapterName)) {
++      return null;
++    }
++    return latest;
++  }
++
++  void _openSourceSheet() {
++    if (dialogs.isRunning) return;
+     if (widget.pluginsController.pluginList.isEmpty) {
+       KazumiDialog.showToast(
+         message: '还没有规则，无法开始观看',
+@@ -328,13 +378,78 @@ class _InfoPageState extends State<InfoPage>
+       );
+       return;
+     }
++    final recentSources = recentOnlineSourceNames(
++      _onlineHistoriesForCurrentBangumi(),
++    );
+     showAdaptiveBottomSheet<void>(
+       context: context,
+       maxHeightFactor: 0.88,
+-      builder: (_) => SourceSheet(infoController: infoController),
++      builder: (_) => SourceSheet(
++        infoController: infoController,
++        recentSources: recentSources,
++      ),
+     );
+   }
+ 
++  Future<void> _startWatching() async {
++    if (dialogs.isRunning) return;
++    if (widget.pluginsController.pluginList.isEmpty) {
++      _openSourceSheet();
++      return;
++    }
++    final latestHistory = widget.historyController.getLatestHistoryForBangumi(
++      infoController.bangumiItem.id,
++      entryKind: HistoryEntryKind.online,
++    );
++    if (latestHistory == null) {
++      _openSourceSheet();
++      return;
++    }
++    if (latestHistory.lastSrc.isEmpty ||
++        !_hasInstalledPlugin(latestHistory.adapterName)) {
++      KazumiDialog.showToast(
++        message: '上次播放源「${latestHistory.adapterName}」暂不可用，已为你打开选源列表',
++      );
++      _openSourceSheet();
++      return;
++    }
++
++    var shouldFallbackToSourceSheet = false;
++    await dialogs.run((task) async {
++      final cancelToken = RuleCancelToken();
++      final result = await task.loading(
++        message: '正在打开上次播放源「${latestHistory.adapterName}」',
++        barrierDismissible: isDesktop(),
++        onCancel: cancelToken.cancel,
++        action: () => widget.historyPlaybackService.open(
++          latestHistory,
++          cancelToken: cancelToken,
++        ),
++      );
++      switch (result) {
++        case HistoryPlaybackReady(:final args):
++          task.withContext(
++            (context) => context.pushNamed('/video/', arguments: args),
++          );
++        case HistoryPlaybackUnavailable():
++          shouldFallbackToSourceSheet = true;
++      }
++    }, onError: (error, stackTrace) {
++      KazumiLogger().w(
++        'InfoPage: failed to open last source ${latestHistory.adapterName}',
++        error: error,
++      );
++      shouldFallbackToSourceSheet = true;
++    });
++
++    if (shouldFallbackToSourceSheet && mounted) {
++      KazumiDialog.showToast(
++        message: '上次播放源「${latestHistory.adapterName}」暂不可用，已为你打开选源列表',
++      );
++      _openSourceSheet();
++    }
++  }
++
+   Future<void> _waitForMinimumBangumiInfoLoadingDuration(
+       DateTime loadingStartedAt) async {
+     final elapsed = DateTime.now().difference(loadingStartedAt);
+@@ -389,6 +504,7 @@ class _InfoPageState extends State<InfoPage>
+                   EmbeddedNativeControlArea(
+                     child: InfoActionsMenu(
+                       bangumiItem: infoController.bangumiItem,
++                      onSelectSource: _openSourceSheet,
+                     ),
+                   ),
+                   if (isDesktop() && !showWindowButton)
+@@ -485,12 +601,51 @@ class _InfoPageState extends State<InfoPage>
+           );
+         }),
+       ),
+-      floatingActionButton: FloatingActionButton.extended(
+-        tooltip: '开始观看',
+-        onPressed: _startWatching,
+-        label: const Text('开始观看'),
+-        icon: const Icon(Icons.play_arrow_rounded),
+-      ),
++      floatingActionButton: Observer(builder: (context) {
++        // Track observable lists so the watch button refreshes after playback
++        // or plugin list changes.
++        widget.historyController.histories.length;
++        widget.pluginsController.pluginList.length;
++        final latestHistory = _findReusableOnlineHistory();
++        if (latestHistory == null) {
++          return FloatingActionButton.extended(
++            heroTag: null,
++            tooltip: '开始观看',
++            onPressed: _startWatching,
++            label: const Text('开始观看'),
++            icon: const Icon(Icons.play_arrow_rounded),
++          );
++        }
++        final colors = Theme.of(context).colorScheme;
++        return Row(
++          mainAxisSize: MainAxisSize.min,
++          children: [
++            FloatingActionButton(
++              heroTag: null,
++              tooltip: '切换播放源',
++              backgroundColor: colors.secondaryContainer,
++              foregroundColor: colors.onSecondaryContainer,
++              onPressed: _openSourceSheet,
++              child: const Icon(Icons.swap_horiz_rounded),
++            ),
++            const SizedBox(width: 12),
++            FloatingActionButton.extended(
++              heroTag: null,
++              tooltip: '继续观看（${latestHistory.adapterName}）',
++              onPressed: _startWatching,
++              icon: const Icon(Icons.play_arrow_rounded),
++              label: ConstrainedBox(
++                constraints: const BoxConstraints(maxWidth: 180),
++                child: Text(
++                  '继续观看 · ${latestHistory.adapterName}',
++                  maxLines: 1,
++                  overflow: TextOverflow.ellipsis,
++                ),
++              ),
++            ),
++          ],
++        );
++      }),
+     );
+   }
+ }
+diff --git a/lib/pages/info/source_priority.dart b/lib/pages/info/source_priority.dart
+new file mode 100644
+index 0000000..65dfc0c
+--- /dev/null
++++ b/lib/pages/info/source_priority.dart
+@@ -0,0 +1,84 @@
++import 'package:kazumi/modules/history/history_module.dart';
++import 'package:kazumi/modules/search/plugin_search_module.dart';
++
++/// Extracts deduplicated online source names ordered from most recent to oldest.
++List<String> recentOnlineSourceNames(Iterable<History> histories) {
++  final seen = <String>{};
++  final names = <String>[];
++  for (final history in histories) {
++    if (HistoryEntryKind.normalize(history.entryKind) !=
++        HistoryEntryKind.online) {
++      continue;
++    }
++    final name = history.adapterName;
++    if (name.trim().isEmpty) {
++      continue;
++    }
++    if (seen.add(name)) {
++      names.add(name);
++    }
++  }
++  return names;
++}
++
++/// Moves items whose names appear in [recentSourceNames] to the front in recency
++/// order while preserving the relative order of all remaining items.
++List<T> prioritizeSourcesByHistory<T>(
++  Iterable<T> sources,
++  List<String> recentSourceNames,
++  String Function(T source) nameOf,
++) {
++  final sourceList = sources.toList(growable: false);
++  if (recentSourceNames.isEmpty || sourceList.length <= 1) {
++    return sourceList;
++  }
++
++  final priorityByName = <String, int>{};
++  for (final name in recentSourceNames) {
++    if (name.trim().isEmpty) continue;
++    priorityByName.putIfAbsent(name, () => priorityByName.length);
++  }
++  if (priorityByName.isEmpty) {
++    return sourceList;
++  }
++
++  final prioritized = <({int priority, T item})>[];
++  final remaining = <T>[];
++  for (final item in sourceList) {
++    final priority = priorityByName[nameOf(item)];
++    if (priority != null) {
++      prioritized.add((priority: priority, item: item));
++    } else {
++      remaining.add(item);
++    }
++  }
++  prioritized.sort((a, b) => a.priority.compareTo(b.priority));
++  return [
++    for (final entry in prioritized) entry.item,
++    ...remaining,
++  ];
++}
++
++/// Decides which source group should auto-expand in `SourceSheet`.
++///
++/// When [preferredSource] exists in the sheet:
++/// - expands it immediately once it has valid results;
++/// - waits (`null`) while it is still searching;
++/// - falls back to [firstResultSource] once it finishes without usable results.
++String? resolveAutoExpandSource({
++  required String? preferredSource,
++  required PluginSearchStatus? preferredStatus,
++  required bool preferredHasResults,
++  required String? firstResultSource,
++}) {
++  if (preferredSource == null) {
++    return firstResultSource;
++  }
++  if (preferredHasResults) {
++    return preferredSource;
++  }
++  if (preferredStatus == PluginSearchStatus.pending) {
++    return null;
++  }
++  return firstResultSource;
++}
+diff --git a/lib/pages/info/source_sheet.dart b/lib/pages/info/source_sheet.dart
+index 999676d..a49f87a 100644
+--- a/lib/pages/info/source_sheet.dart
++++ b/lib/pages/info/source_sheet.dart
+@@ -16,6 +16,7 @@ import 'package:kazumi/bean/widget/state_presentation.dart';
+ import 'package:kazumi/modules/search/plugin_search_module.dart';
+ import 'package:kazumi/pages/collect/collect_controller.dart';
+ import 'package:kazumi/pages/info/info_controller.dart';
++import 'package:kazumi/pages/info/source_priority.dart';
+ import 'package:kazumi/pages/video/video_playback_args.dart';
+ import 'package:kazumi/plugins/anti_crawler_config.dart';
+ import 'package:kazumi/plugins/plugins.dart';
+@@ -33,9 +34,14 @@ part 'source_captcha_flow.dart';
+ part 'source_sheet_view.dart';
+ 
+ class SourceSheet extends StatefulWidget {
+-  const SourceSheet({super.key, required this.infoController});
++  const SourceSheet({
++    super.key,
++    required this.infoController,
++    this.recentSources = const [],
++  });
+ 
+   final InfoController infoController;
++  final List<String> recentSources;
+ 
+   @override
+   State<SourceSheet> createState() => _SourceSheetState();
+@@ -63,7 +69,10 @@ class _SourceSheetState extends State<SourceSheet> with KazumiDialogOwner {
+       onVerified: _showVerifiedResult,
+       onCancelled: (plugin) => _retry(plugin.name),
+     );
+-    _searchService.queryAllSource(_keyword);
++    _searchService.queryAllSource(
++      _keyword,
++      preferredSources: widget.recentSources,
++    );
+   }
+ 
+   @override
+@@ -178,8 +187,13 @@ class _SourceSheetState extends State<SourceSheet> with KazumiDialogOwner {
+   Widget build(BuildContext context) => Observer(
+         builder: (context) {
+           // Snapshot observable values here; lazy list builders are not tracked.
++          final orderedPlugins = prioritizeSourcesByHistory(
++            _pluginsController.pluginList,
++            widget.recentSources,
++            (plugin) => plugin.name,
++          );
+           final groupsByName = {
+-            for (final plugin in _pluginsController.pluginList)
++            for (final plugin in orderedPlugins)
+               plugin.name: _SourceSearchGroup(
+                 name: plugin.name,
+                 keyword: _keywordFor(plugin.name),
+@@ -188,9 +202,17 @@ class _SourceSheetState extends State<SourceSheet> with KazumiDialogOwner {
+                 results: <SearchItem>[],
+               ),
+           };
++          String? preferredSource;
++          for (final sourceName in widget.recentSources) {
++            if (groupsByName.containsKey(sourceName)) {
++              preferredSource = sourceName;
++              break;
++            }
++          }
+           final seenBySource = <String, Set<String>>{};
+           String? firstResultSource;
+-          // Responses follow completion order; groups keep configured order.
++          // Responses follow completion order; groups prioritize recent history
++          // then keep configured order.
+           for (final response
+               in widget.infoController.pluginSearchResponseList) {
+             final group = groupsByName[response.pluginName];
+@@ -204,6 +226,7 @@ class _SourceSheetState extends State<SourceSheet> with KazumiDialogOwner {
+           return _SourceSheetView(
+             keyword: _keyword,
+             groups: groupsByName.values.toList(),
++            preferredSource: preferredSource,
+             firstResultSource: firstResultSource,
+             onSourceSearch: _showCustomKeyword,
+             onSourceAliasSearch: _showAliasPicker,
+diff --git a/lib/pages/info/source_sheet_view.dart b/lib/pages/info/source_sheet_view.dart
+index 360d007..56103c3 100644
+--- a/lib/pages/info/source_sheet_view.dart
++++ b/lib/pages/info/source_sheet_view.dart
+@@ -36,6 +36,7 @@ class _SourceSheetView extends StatefulWidget {
+   const _SourceSheetView({
+     required this.keyword,
+     required this.groups,
++    required this.preferredSource,
+     required this.firstResultSource,
+     required this.onSourceSearch,
+     required this.onSourceAliasSearch,
+@@ -48,6 +49,7 @@ class _SourceSheetView extends StatefulWidget {
+ 
+   final String keyword;
+   final List<_SourceSearchGroup> groups;
++  final String? preferredSource;
+   final String? firstResultSource;
+   final ValueChanged<String> onSourceSearch;
+   final ValueChanged<String> onSourceAliasSearch;
+@@ -83,10 +85,26 @@ class _SourceSheetViewState extends State<_SourceSheetView> {
+   }
+ 
+   void _autoExpandFirstResult() {
+-    final name = widget.firstResultSource;
+-    if (_autoExpansionHandled || name == null) return;
++    if (_autoExpansionHandled) return;
++    _SourceSearchGroup? preferredGroup;
++    final preferredName = widget.preferredSource;
++    if (preferredName != null) {
++      for (final group in widget.groups) {
++        if (group.name == preferredName) {
++          preferredGroup = group;
++          break;
++        }
++      }
++    }
++    final target = resolveAutoExpandSource(
++      preferredSource: preferredGroup?.name,
++      preferredStatus: preferredGroup?.status,
++      preferredHasResults: preferredGroup?.hasResults ?? false,
++      firstResultSource: widget.firstResultSource,
++    );
++    if (target == null) return;
+     _autoExpansionHandled = true;
+-    _display[name] = _SourceDisplay.preview;
++    _display[target] = _SourceDisplay.preview;
+   }
+ 
+   @override
+@@ -179,6 +197,8 @@ class _SourceSheetViewState extends State<_SourceSheetView> {
+   Widget _buildSourceGroup(_SourceSearchGroup group) {
+     final theme = Theme.of(context);
+     final colors = theme.colorScheme;
++    final isLastUsed = group.name == widget.preferredSource;
++    final lastUsedSemantics = isLastUsed ? '，上次观看' : '';
+     final display = _display[group.name] ?? _SourceDisplay.collapsed;
+     final collapsed = display == _SourceDisplay.collapsed;
+     final duration = MediaQuery.disableAnimationsOf(context)
+@@ -200,7 +220,8 @@ class _SourceSheetViewState extends State<_SourceSheetView> {
+                   header: true,
+                   button: true,
+                   expanded: !collapsed,
+-                  label: '来源规则：${group.name}，${group.statusLabel}',
++                  label:
++                      '来源规则：${group.name}$lastUsedSemantics，${group.statusLabel}',
+                   onTap: toggle,
+                   excludeSemantics: true,
+                   child: Material(
+@@ -215,12 +236,50 @@ class _SourceSheetViewState extends State<_SourceSheetView> {
+                           child: Row(
+                             children: [
+                               Expanded(
+-                                  child: Text(
+-                                group.name,
+-                                style: theme.textTheme.labelLarge?.copyWith(
+-                                  color: colors.onSurfaceVariant,
++                                child: Row(
++                                  children: [
++                                    Flexible(
++                                      child: Text(
++                                        group.name,
++                                        maxLines: 1,
++                                        overflow: TextOverflow.ellipsis,
++                                        style: theme.textTheme.labelLarge
++                                            ?.copyWith(
++                                          color: isLastUsed
++                                              ? colors.primary
++                                              : colors.onSurfaceVariant,
++                                          fontWeight: isLastUsed
++                                              ? FontWeight.w600
++                                              : null,
++                                        ),
++                                      ),
++                                    ),
++                                    if (isLastUsed) ...[
++                                      const SizedBox(width: 8),
++                                      Container(
++                                        padding: const EdgeInsets.symmetric(
++                                          horizontal: 8,
++                                          vertical: 2,
++                                        ),
++                                        decoration: BoxDecoration(
++                                          color: colors.secondaryContainer,
++                                          borderRadius:
++                                              BorderRadius.circular(8),
++                                        ),
++                                        child: Text(
++                                          '上次观看',
++                                          style: theme.textTheme.labelSmall
++                                              ?.copyWith(
++                                            color:
++                                                colors.onSecondaryContainer,
++                                            fontWeight: FontWeight.w600,
++                                          ),
++                                        ),
++                                      ),
++                                    ],
++                                  ],
+                                 ),
+-                              )),
++                              ),
+                               const SizedBox(width: 8),
+                               Text(
+                                 group.statusLabel,
+diff --git a/lib/repositories/history_repository.dart b/lib/repositories/history_repository.dart
+index 06eaa26..b1c8cfe 100644
+--- a/lib/repositories/history_repository.dart
++++ b/lib/repositories/history_repository.dart
+@@ -31,6 +31,18 @@ abstract class IHistoryRepository {
+   /// 获取所有历史记录（按时间倒序）
+   List<History> getAllHistories();
+ 
++  /// 获取指定番剧的历史记录（按最近观看时间倒序，跳过空来源名）
++  List<History> getHistoriesForBangumi(
++    int bangumiId, {
++    String? entryKind,
++  });
++
++  /// 获取指定番剧最近一次观看的历史记录
++  History? getLatestHistoryForBangumi(
++    int bangumiId, {
++    String? entryKind,
++  });
++
+   /// 获取特定番剧的历史记录
+   ///
+   /// [adapterName] 适配器名称
+@@ -180,6 +192,37 @@ class HistoryRepository implements IHistoryRepository {
+     }
+   }
+ 
++  @override
++  List<History> getHistoriesForBangumi(
++    int bangumiId, {
++    String? entryKind,
++  }) {
++    final normalizedKind =
++        entryKind == null ? null : HistoryEntryKind.normalize(entryKind);
++    return getAllHistories().where((history) {
++      if (history.bangumiItem.id != bangumiId) {
++        return false;
++      }
++      if (history.adapterName.trim().isEmpty) {
++        return false;
++      }
++      if (normalizedKind != null &&
++          HistoryEntryKind.normalize(history.entryKind) != normalizedKind) {
++        return false;
++      }
++      return true;
++    }).toList();
++  }
++
++  @override
++  History? getLatestHistoryForBangumi(
++    int bangumiId, {
++    String? entryKind,
++  }) {
++    final matches = getHistoriesForBangumi(bangumiId, entryKind: entryKind);
++    return matches.isEmpty ? null : matches.first;
++  }
++
+   @override
+   History? getHistory(
+     String adapterName,
+diff --git a/lib/request/clients/bangumi_client.dart b/lib/request/clients/bangumi_client.dart
+index 3624dcf..867a47c 100644
+--- a/lib/request/clients/bangumi_client.dart
++++ b/lib/request/clients/bangumi_client.dart
+@@ -56,7 +56,7 @@ class BangumiClient {
+     CancelToken? cancelToken,
+   }) async {
+     final uri = Uri.parse(url);
+-    final route = _route(uri, requiresAuth);
++    final route = _route(uri, method, requiresAuth);
+     try {
+       final response = await DioFactory.bangumiDio.request(
+         route == BangumiAcceleration.mirror
+@@ -87,11 +87,37 @@ class BangumiClient {
+   }
+ 
+   /// Requests carrying the access token only reach the official API over ECH.
+-  BangumiAcceleration _route(Uri uri, bool requiresAuth) {
++  /// Self-builds without mirror signing credentials also bypass protected mirror
++  /// endpoints via ECH so search and comments keep working out of the box.
++  BangumiAcceleration _route(Uri uri, String method, bool requiresAuth) {
++    return resolveRoute(
++      uri: uri,
++      method: method,
++      requiresAuth: requiresAuth,
++      configuredRoute: BangumiAcceleration.current,
++      hasMirrorCredentials: hasBangumiMirrorCredentials,
++    );
++  }
++
++  static BangumiAcceleration resolveRoute({
++    required Uri uri,
++    required String method,
++    required bool requiresAuth,
++    required BangumiAcceleration configuredRoute,
++    required bool hasMirrorCredentials,
++  }) {
+     if (!ApiEndpoints.bangumiPublicApiHosts.contains(uri.host)) {
+       return BangumiAcceleration.direct;
+     }
+-    return requiresAuth ? BangumiAcceleration.ech : BangumiAcceleration.current;
++    if (requiresAuth) {
++      return BangumiAcceleration.ech;
++    }
++    if (configuredRoute == BangumiAcceleration.mirror &&
++        isProtectedMirrorPath(method, uri.path) &&
++        !hasMirrorCredentials) {
++      return BangumiAcceleration.ech;
++    }
++    return configuredRoute;
+   }
+ 
+   Map<String, dynamic> _headers({
+@@ -111,7 +137,7 @@ class BangumiClient {
+       headers['Authorization'] = 'Bearer $token';
+     }
+     if (route == BangumiAcceleration.mirror &&
+-        _isProtectedMirrorPath(method, path)) {
++        isProtectedMirrorPath(method, path)) {
+       final timestamp = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+       final body = data == null ? '' : jsonEncode(data);
+       headers['X-AppId'] = bangumiMirrorCredentials['id'];
+@@ -126,7 +152,7 @@ class BangumiClient {
+     return headers;
+   }
+ 
+-  bool _isProtectedMirrorPath(String method, String path) {
++  static bool isProtectedMirrorPath(String method, String path) {
+     if (method == 'POST' && path == '/v0/search/subjects') {
+       return true;
+     }
+diff --git a/lib/services/plugin/plugin_search_service.dart b/lib/services/plugin/plugin_search_service.dart
+index 67e606a..bc43be4 100644
+--- a/lib/services/plugin/plugin_search_service.dart
++++ b/lib/services/plugin/plugin_search_service.dart
+@@ -1,5 +1,6 @@
+ import 'package:kazumi/modules/search/plugin_search_module.dart';
+ import 'package:kazumi/pages/info/info_controller.dart';
++import 'package:kazumi/pages/info/source_priority.dart';
+ import 'package:kazumi/plugins/plugins.dart';
+ import 'package:kazumi/plugins/plugins_controller.dart';
+ import 'package:kazumi/services/logging/logger.dart';
+@@ -56,11 +57,18 @@ class PluginSearchService {
+     return false;
+   }
+ 
+-  Future<void> queryAllSource(String keyword) async {
++  Future<void> queryAllSource(
++    String keyword, {
++    List<String> preferredSources = const [],
++  }) async {
+     infoController.pluginSearchResponseList.clear();
+     infoController.pluginSearchStatus.clear();
+ 
+-    final plugins = List<Plugin>.of(pluginsController.pluginList);
++    final plugins = prioritizeSourcesByHistory(
++      List<Plugin>.of(pluginsController.pluginList),
++      preferredSources,
++      (plugin) => plugin.name,
++    );
+     for (final plugin in plugins) {
+       infoController.pluginSearchStatus[plugin.name] =
+           PluginSearchStatus.pending;
+diff --git a/lib/utils/bangumi_mirror_credentials.dart b/lib/utils/bangumi_mirror_credentials.dart
+index 136c085..69a3cce 100644
+--- a/lib/utils/bangumi_mirror_credentials.dart
++++ b/lib/utils/bangumi_mirror_credentials.dart
+@@ -4,3 +4,7 @@ const Map<String, String> bangumiMirrorCredentials = {
+   'id': String.fromEnvironment('KAZUMI_APPID'),
+   'value': String.fromEnvironment('KAZUMI_KEY'),
+ };
++
++bool get hasBangumiMirrorCredentials =>
++    (bangumiMirrorCredentials['id']?.trim().isNotEmpty ?? false) &&
++    (bangumiMirrorCredentials['value']?.trim().isNotEmpty ?? false);
+diff --git a/test/bangumi_client_route_test.dart b/test/bangumi_client_route_test.dart
+new file mode 100644
+index 0000000..c4b7b11
+--- /dev/null
++++ b/test/bangumi_client_route_test.dart
+@@ -0,0 +1,95 @@
++import 'package:flutter_test/flutter_test.dart';
++import 'package:kazumi/request/clients/bangumi_client.dart';
++import 'package:kazumi/services/network/bangumi_acceleration.dart';
++
++void main() {
++  group('BangumiClient.resolveRoute', () {
++    test('falls back to ECH for protected mirror paths without credentials',
++        () {
++      expect(
++        BangumiClient.resolveRoute(
++          uri: Uri.parse('https://api.bgm.tv/v0/search/subjects?limit=20'),
++          method: 'POST',
++          requiresAuth: false,
++          configuredRoute: BangumiAcceleration.mirror,
++          hasMirrorCredentials: false,
++        ),
++        BangumiAcceleration.ech,
++      );
++
++      expect(
++        BangumiClient.resolveRoute(
++          uri: Uri.parse('https://next.bgm.tv/p1/subjects/123/comments'),
++          method: 'GET',
++          requiresAuth: false,
++          configuredRoute: BangumiAcceleration.mirror,
++          hasMirrorCredentials: false,
++        ),
++        BangumiAcceleration.ech,
++      );
++    });
++
++    test('keeps mirror route for unprotected paths even without credentials',
++        () {
++      expect(
++        BangumiClient.resolveRoute(
++          uri: Uri.parse('https://api.bgm.tv/v0/subjects/123'),
++          method: 'GET',
++          requiresAuth: false,
++          configuredRoute: BangumiAcceleration.mirror,
++          hasMirrorCredentials: false,
++        ),
++        BangumiAcceleration.mirror,
++      );
++    });
++
++    test('keeps mirror route for protected paths when credentials are present',
++        () {
++      expect(
++        BangumiClient.resolveRoute(
++          uri: Uri.parse('https://api.bgm.tv/v0/search/subjects?limit=20'),
++          method: 'POST',
++          requiresAuth: false,
++          configuredRoute: BangumiAcceleration.mirror,
++          hasMirrorCredentials: true,
++        ),
++        BangumiAcceleration.mirror,
++      );
++    });
++
++    test('preserves direct and auth-over-ECH routing rules', () {
++      expect(
++        BangumiClient.resolveRoute(
++          uri: Uri.parse('https://api.kazumi.fyi/kazumi/v1/popular/subjects'),
++          method: 'GET',
++          requiresAuth: false,
++          configuredRoute: BangumiAcceleration.mirror,
++          hasMirrorCredentials: false,
++        ),
++        BangumiAcceleration.direct,
++      );
++
++      expect(
++        BangumiClient.resolveRoute(
++          uri: Uri.parse('https://api.bgm.tv/v0/search/subjects'),
++          method: 'POST',
++          requiresAuth: false,
++          configuredRoute: BangumiAcceleration.direct,
++          hasMirrorCredentials: false,
++        ),
++        BangumiAcceleration.direct,
++      );
++
++      expect(
++        BangumiClient.resolveRoute(
++          uri: Uri.parse('https://api.bgm.tv/v0/me'),
++          method: 'GET',
++          requiresAuth: true,
++          configuredRoute: BangumiAcceleration.mirror,
++          hasMirrorCredentials: true,
++        ),
++        BangumiAcceleration.ech,
++      );
++    });
++  });
++}
+diff --git a/test/history_repository_test.dart b/test/history_repository_test.dart
+index eed0c21..4127bd3 100644
+--- a/test/history_repository_test.dart
++++ b/test/history_repository_test.dart
+@@ -272,6 +272,99 @@ void main() {
+       await reconciliation;
+       expect(reconciliationStarted, isTrue);
+     });
++
++    test('queries latest and ordered histories by bangumi id and entry kind',
++        () async {
++      final repository = HistoryRepository(
++        historiesBox: historiesBox,
++        privateModeReader: () => privateMode,
++        progressSyncAppender: _noopHistorySync,
++        deleteSyncAppender: _noopDeleteSync,
++        clearSyncAppender: _noopClearSync,
++      );
++      final targetItem = _item(100);
++      final otherItem = _item(200);
++
++      final olderOnline = History(
++        targetItem,
++        1,
++        'sourceA',
++        DateTime.utc(2026, 1, 1, 10, 0),
++        'https://a.example/100',
++        'EP1',
++        entryKind: HistoryEntryKind.online,
++      );
++      final newerOnline = History(
++        targetItem,
++        2,
++        'sourceB',
++        DateTime.utc(2026, 1, 2, 10, 0),
++        'https://b.example/100',
++        'EP2',
++        entryKind: HistoryEntryKind.online,
++      );
++      final newestOffline = History(
++        targetItem,
++        3,
++        'sourceC',
++        DateTime.utc(2026, 1, 3, 10, 0),
++        '',
++        'EP3',
++        entryKind: HistoryEntryKind.offline,
++      );
++      final blankAdapter = History(
++        targetItem,
++        4,
++        '   ',
++        DateTime.utc(2026, 1, 4, 10, 0),
++        'https://blank.example/100',
++        'EP4',
++        entryKind: HistoryEntryKind.online,
++      );
++      final otherOnline = History(
++        otherItem,
++        1,
++        'sourceD',
++        DateTime.utc(2026, 1, 5, 10, 0),
++        'https://d.example/200',
++        'EP1',
++        entryKind: HistoryEntryKind.online,
++      );
++
++      await historiesBox.put(olderOnline.key, olderOnline);
++      await historiesBox.put(newerOnline.key, newerOnline);
++      await historiesBox.put(newestOffline.key, newestOffline);
++      await historiesBox.put(blankAdapter.key, blankAdapter);
++      await historiesBox.put(otherOnline.key, otherOnline);
++
++      final onlineHistories = repository.getHistoriesForBangumi(
++        100,
++        entryKind: HistoryEntryKind.online,
++      );
++      expect(
++        onlineHistories.map((h) => h.adapterName).toList(),
++        ['sourceB', 'sourceA'],
++      );
++
++      final latestOnline = repository.getLatestHistoryForBangumi(
++        100,
++        entryKind: HistoryEntryKind.online,
++      );
++      expect(latestOnline?.adapterName, 'sourceB');
++      expect(latestOnline?.lastSrc, 'https://b.example/100');
++
++      final allForTarget = repository.getHistoriesForBangumi(100);
++      expect(
++        allForTarget.map((h) => h.adapterName).toList(),
++        ['sourceC', 'sourceB', 'sourceA'],
++      );
++      expect(
++        repository.getLatestHistoryForBangumi(100)?.adapterName,
++        'sourceC',
++      );
++      expect(repository.getHistoriesForBangumi(999), isEmpty);
++      expect(repository.getLatestHistoryForBangumi(999), isNull);
++    });
+   });
+ }
+ 
+diff --git a/test/source_priority_test.dart b/test/source_priority_test.dart
+new file mode 100644
+index 0000000..a2fdce3
+--- /dev/null
++++ b/test/source_priority_test.dart
+@@ -0,0 +1,175 @@
++import 'package:flutter_test/flutter_test.dart';
++import 'package:kazumi/modules/bangumi/bangumi_item.dart';
++import 'package:kazumi/modules/bangumi/bangumi_tag.dart';
++import 'package:kazumi/modules/history/history_module.dart';
++import 'package:kazumi/modules/search/plugin_search_module.dart';
++import 'package:kazumi/pages/info/source_priority.dart';
++
++void main() {
++  group('recentOnlineSourceNames', () {
++    test('deduplicates online adapter names in recency order and skips offline',
++        () {
++      final item = _item(1);
++      final histories = [
++        History(
++          item,
++          3,
++          'offlineOnly',
++          DateTime.utc(2026, 1, 4),
++          '',
++          'EP3',
++          entryKind: HistoryEntryKind.offline,
++        ),
++        History(
++          item,
++          2,
++          'mutefun',
++          DateTime.utc(2026, 1, 3),
++          'https://m.example/1',
++          'EP2',
++          entryKind: HistoryEntryKind.online,
++        ),
++        History(
++          item,
++          1,
++          '  ',
++          DateTime.utc(2026, 1, 2),
++          'https://blank.example/1',
++          'EP1',
++          entryKind: HistoryEntryKind.online,
++        ),
++        History(
++          item,
++          1,
++          'mutefun',
++          DateTime.utc(2026, 1, 2),
++          'https://m.example/old',
++          'EP1',
++          entryKind: HistoryEntryKind.online,
++        ),
++        History(
++          item,
++          1,
++          'giriGiriLove',
++          DateTime.utc(2026, 1, 1),
++          'https://g.example/1',
++          'EP1',
++          entryKind: HistoryEntryKind.online,
++        ),
++      ];
++
++      expect(
++        recentOnlineSourceNames(histories),
++        ['mutefun', 'giriGiriLove'],
++      );
++    });
++  });
++
++  group('prioritizeSourcesByHistory', () {
++    test('pins recent sources in recency order and preserves rest', () {
++      const plugins = ['alpha', 'beta', 'gamma', 'delta', 'epsilon'];
++      final ordered = prioritizeSourcesByHistory(
++        plugins,
++        ['delta', 'beta', 'missingPlugin'],
++        (name) => name,
++      );
++
++      expect(ordered, ['delta', 'beta', 'alpha', 'gamma', 'epsilon']);
++    });
++
++    test('returns original order when history is empty', () {
++      const plugins = ['alpha', 'beta', 'gamma'];
++      final ordered = prioritizeSourcesByHistory(
++        plugins,
++        const [],
++        (name) => name,
++      );
++
++      expect(ordered, ['alpha', 'beta', 'gamma']);
++    });
++  });
++
++  group('resolveAutoExpandSource', () {
++    test('expands firstResultSource when there is no preferred source', () {
++      expect(
++        resolveAutoExpandSource(
++          preferredSource: null,
++          preferredStatus: null,
++          preferredHasResults: false,
++          firstResultSource: 'alpha',
++        ),
++        'alpha',
++      );
++    });
++
++    test('waits while preferred source is still pending', () {
++      expect(
++        resolveAutoExpandSource(
++          preferredSource: 'mutefun',
++          preferredStatus: PluginSearchStatus.pending,
++          preferredHasResults: false,
++          firstResultSource: 'alpha',
++        ),
++        isNull,
++      );
++    });
++
++    test('expands preferred source once it has valid results', () {
++      expect(
++        resolveAutoExpandSource(
++          preferredSource: 'mutefun',
++          preferredStatus: PluginSearchStatus.success,
++          preferredHasResults: true,
++          firstResultSource: 'alpha',
++        ),
++        'mutefun',
++      );
++    });
++
++    test('falls back to first working source when preferred fails or is empty',
++        () {
++      for (final status in const [
++        PluginSearchStatus.noResult,
++        PluginSearchStatus.error,
++        PluginSearchStatus.captcha,
++        PluginSearchStatus.success,
++      ]) {
++        expect(
++          resolveAutoExpandSource(
++            preferredSource: 'mutefun',
++            preferredStatus: status,
++            preferredHasResults: false,
++            firstResultSource: 'alpha',
++          ),
++          'alpha',
++        );
++      }
++    });
++  });
++}
++
++BangumiItem _item(int id) {
++  return BangumiItem(
++    id: id,
++    type: 2,
++    name: 'subject $id',
++    nameCn: '条目 $id',
++    summary: '',
++    airDate: '2026-01-01',
++    airWeekday: 4,
++    rank: 0,
++    images: const {
++      'large': '',
++      'common': '',
++      'medium': '',
++      'small': '',
++      'grid': '',
++    },
++    tags: const <BangumiTag>[],
++    alias: const [],
++    ratingScore: 0,
++    votes: 0,
++    votesCount: const [],
++    info: '',
++  );
++}
